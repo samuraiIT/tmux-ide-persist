@@ -1,0 +1,109 @@
+#!/usr/bin/python3
+"""Attach one interactive agent terminal to its bounded, user-owned unit."""
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TTL = 5400
+RUNTIME = Path("/run/user") / str(os.getuid())
+AGENTS = {
+    "codex": "codex",
+    "claude": "claude",
+}
+os.environ.setdefault("XDG_RUNTIME_DIR", str(RUNTIME))
+
+
+def tmux(name, *args, **kwargs):
+    return subprocess.run(["tmux", "-S", str(RUNTIME / ("ide-agent-" + name) / "socket"),
+                           "-f", str(ROOT / "config/tmux.conf"), *args], **kwargs)
+
+
+def agent_session_name(agent, directory):
+    suffix = hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
+    return f"{agent}-{suffix}"
+
+
+def serve(name, ttl=TTL, agent=None):
+    # Debian tmux otherwise moves each pane into an independent tmux-spawn scope.
+    # Keep pane processes in this unit, but restore the real bus for applications.
+    bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + str(RUNTIME / "bus"))
+    executable = shutil.which(AGENTS[agent]) if agent else None
+    if agent and not executable:
+        sys.exit(f"{agent} was not found in PATH.")
+    command = [str(Path(executable).resolve())] if executable else []
+    tmux(name, "new-session", "-d", "-s", name, "-c", os.getcwd(),
+         "-e", "DBUS_SESSION_BUS_ADDRESS=" + bus,
+         *command,
+         env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null"}, check=True)
+    idle_since = time.monotonic()
+    previous = None
+    while True:
+        state = tmux(name, "display-message", "-p", "-t", "=" + name + ":",
+                     "#{session_attached} #{session_last_attached}", capture_output=True, text=True)
+        if state.returncode or not state.stdout.strip():
+            return
+        attached, _, stamp = state.stdout.strip().partition(" ")
+        if attached != "0" or previous != stamp:
+            idle_since = time.monotonic()
+        previous = stamp
+        if time.monotonic() - idle_since >= ttl:
+            # tmux evaluates and executes this condition on its own command queue.
+            condition = "#{&&:#{==:#{session_attached},0},#{==:#{session_last_attached}," + stamp + "}}"
+            tmux(name, "if-shell", "-F", "-t", "=" + name + ":", condition,
+                 "kill-session -t =" + name, check=False)
+        time.sleep(min(5, ttl))
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["list"]:
+        os.execlp("systemctl", "systemctl", "--user", "list-units", "ide-agent-*.service", "--no-legend")
+    agent = None
+    serving = args[:1] == ["--serve"]
+    if serving and len(args) in (2, 3):
+        name = args[1]
+        agent = args[2] if len(args) == 3 else None
+        if agent is not None and agent not in AGENTS:
+            sys.exit("Unknown agent.")
+    elif len(args) == 2 and args[0] == "--agent" and args[1] in AGENTS:
+        agent = args[1]
+        name = agent_session_name(agent, Path.cwd().resolve())
+    elif len(args) <= 1 and not serving:
+        name = args[0] if args else "work"
+    else:
+        sys.exit("Usage: agent-ssh [name | list | --agent codex | --agent claude]")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", name):
+        sys.exit("Use a short terminal name containing letters, digits, _ or -.")
+    if serving:
+        return serve(name, agent=agent)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.getenv("TMUX"):
+        sys.exit("Run agent-ssh [name] from an interactive terminal outside tmux.")
+    unit = "ide-agent-" + name
+    socket = RUNTIME / unit / "socket"
+    if tmux(name, "has-session", "-t", "=" + name, capture_output=True).returncode:
+        if agent and not shutil.which(AGENTS[agent]):
+            sys.exit(f"{agent} was not found in PATH.")
+        result = subprocess.run(["systemd-run", "--user", "--quiet", "--collect",
+                                 "--unit=" + unit, "--working-directory=" + os.getcwd(),
+                                 "--property=RuntimeDirectory=" + unit, "--property=RuntimeDirectoryMode=0700",
+                                 "--property=KillMode=control-group", "--property=TimeoutStopSec=8",
+                                 "--setenv=PATH=" + os.environ["PATH"],
+                                 str(Path(__file__).resolve()), "--serve", name,
+                                 *([agent] if agent else [])], capture_output=True, text=True)
+        for _ in range(60):
+            if tmux(name, "has-session", "-t", "=" + name, capture_output=True).returncode == 0:
+                break
+            time.sleep(.1)
+        else:
+            sys.exit(result.stderr.strip() or "Terminal startup failed. Inspect journalctl --user -u " + unit)
+    os.execvp("tmux", ["tmux", "-S", str(socket), "attach-session", "-d", "-t", "=" + name])
+
+
+if __name__ == "__main__":
+    main()

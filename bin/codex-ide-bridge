@@ -1,0 +1,157 @@
+#!/usr/bin/python3 -I
+"""Connect the Antigravity Codex stdio client to the local Codex daemon."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+
+from wsproto import ConnectionType, WSConnection
+from wsproto.events import AcceptConnection, CloseConnection, Ping, Request, TextMessage
+
+
+IDE_ARGS = [
+    "-c", "features.code_mode_host=true",
+    "-c", "features.windows_sandbox_service=true",
+    "app-server", "--analytics-default-enabled",
+]
+MAX_MESSAGE = 64 * 1024 * 1024
+
+
+def managed_socket():
+    executable = os.environ.get("CODEX_IDE_BRIDGE_CODEX") or shutil.which("codex")
+    if not executable or not Path(executable).is_absolute():
+        raise RuntimeError("install codex in PATH or set CODEX_IDE_BRIDGE_CODEX to its absolute path")
+    result = subprocess.run(
+        [executable, "app-server", "daemon", "version"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    daemon = json.loads(result.stdout)
+    if daemon.get("status") != "running":
+        raise RuntimeError("local Codex daemon is unavailable")
+    socket_path = daemon.get("socketPath")
+    if not isinstance(socket_path, str) or not socket_path:
+        raise RuntimeError("Codex daemon did not report a socket")
+    path = Path(socket_path)
+    if not path.is_absolute():
+        raise RuntimeError("Codex daemon returned a relative socket path")
+    return path
+
+
+def connect_socket(path):
+    def check_private(candidate, expected_type):
+        info = candidate.stat()
+        if (info.st_uid != os.getuid() or info.st_mode & 0o077
+                or stat.S_IFMT(info.st_mode) != expected_type):
+            raise RuntimeError("Codex socket or directory is not private")
+
+    check_private(path.parent, stat.S_IFDIR)
+    endpoint = path.resolve(strict=True)
+    check_private(endpoint.parent, stat.S_IFDIR)
+    check_private(endpoint, stat.S_IFSOCK)
+    peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        peer.settimeout(5)
+        peer.connect(str(endpoint))
+        creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        if struct.unpack("3i", creds)[1] != os.getuid():
+            raise RuntimeError("Codex socket peer is not the current user")
+        peer.setblocking(False)
+        return peer
+    except BaseException:
+        peer.close()
+        raise
+
+
+async def bridge(peer):
+    reader, writer = await asyncio.open_unix_connection(sock=peer)
+    protocol = WSConnection(ConnectionType.CLIENT)
+    ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stdin = asyncio.StreamReader(limit=MAX_MESSAGE)
+    input_pipe, _ = await loop.connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(stdin), sys.stdin.buffer,
+    )
+    stdout_protocol = asyncio.streams.FlowControlMixin()
+    output_pipe, _ = await loop.connect_write_pipe(lambda: stdout_protocol, sys.stdout.buffer)
+    stdout = asyncio.StreamWriter(output_pipe, stdout_protocol, None, loop)
+
+    def send(event):
+        writer.write(protocol.send(event))
+
+    async def from_ide():
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        while line := await stdin.readline():
+            payload = line.decode("utf-8").rstrip("\r\n")
+            if payload:
+                send(TextMessage(data=payload))
+                await writer.drain()
+
+    async def from_daemon():
+        fragments = []
+        length = 0
+        while data := await reader.read(65536):
+            protocol.receive_data(data)
+            for event in protocol.events():
+                if isinstance(event, AcceptConnection):
+                    ready.set()
+                elif isinstance(event, TextMessage):
+                    length += len(event.data)
+                    if length > MAX_MESSAGE:
+                        raise RuntimeError("Codex message exceeds the bridge limit")
+                    fragments.append(event.data)
+                    if event.message_finished:
+                        message = "".join(fragments)
+                        # Preserve newline-delimited stdio framing even if the peer
+                        # sends pretty-printed JSON over the WebSocket.
+                        if "\n" in message or "\r" in message:
+                            message = json.dumps(json.loads(message), ensure_ascii=False)
+                        stdout.write((message + "\n").encode())
+                        await stdout.drain()
+                        fragments.clear()
+                        length = 0
+                elif isinstance(event, Ping):
+                    send(event.response())
+                    await writer.drain()
+                elif isinstance(event, CloseConnection):
+                    send(event.response())
+                    return
+
+    tasks = []
+    try:
+        send(Request(host="localhost", target="/"))
+        tasks = [asyncio.create_task(from_ide()), asyncio.create_task(from_daemon())]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        if not ready.is_set():
+            raise RuntimeError("Codex daemon closed the handshake")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        input_pipe.close()
+        output_pipe.close()
+        writer.close()
+        await writer.wait_closed()
+
+
+def main(args):
+    if args not in (["app-server"], IDE_ARGS):
+        raise RuntimeError("unsupported launch arguments")
+    with connect_socket(managed_socket()) as peer:
+        asyncio.run(bridge(peer))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Codex IDE bridge: {error}", file=sys.stderr)
+        sys.exit(1)

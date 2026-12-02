@@ -2,7 +2,13 @@
 # Explicit session names avoid attaching two IDE tabs to the wrong task.
 set -euo pipefail
 command -v tmux >/dev/null || { echo 'Install tmux first (see README).' >&2; exit 1; }
-project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+script="${BASH_SOURCE[0]}"
+while [[ -L "$script" ]]; do
+  directory="$(cd -- "$(dirname -- "$script")" && pwd -P)"
+  script="$(readlink "$script")"
+  [[ "$script" == /* ]] || script="$directory/$script"
+done
+project_dir="$(cd -- "$(dirname -- "$script")/.." && pwd -P)"
 socket_name=ide-persist
 action=${1:-attach}
 case "$action" in
