@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import runpy
 import subprocess
 import tempfile
+import uuid
 from threading import Event, Thread
 import time
 
@@ -130,10 +132,47 @@ def wait_for_socket(socket, server):
         time.sleep(0.05)
 
 
-def run(binary):
+def bridge_probe(adapter, unit=None, endpoint=None):
+    # Only test code can replace the endpoint. The installed entry point
+    # never accepts a socket or unit from the client.
+    return ["/usr/bin/python3", "-I", "-c", """
+import runpy, sys
+m = runpy.run_path(sys.argv[1])
+shared = m["shared_peer"]
+if sys.argv[2]:
+    assert sys.argv[2].startswith("codex-reconnect-test-")
+    shared.__globals__["UNIT"] = sys.argv[2]
+else:
+    from pathlib import Path
+    m["main"].__globals__["shared_peer"] = lambda: m["connect_socket"](Path(sys.argv[3]))
+m["main"](m["IDE_ARGS"])
+""", str(adapter), unit or "", str(endpoint or "")]
+
+
+def disposable_unit(stack, root, binary, adapter, env):
+    unit = "codex-reconnect-test-" + uuid.uuid4().hex[:12]
+    runtime = Path("/run/user") / str(os.getuid())
+    endpoint = runtime / unit / "rpc.sock"
+    flags = runpy.run_path(str(adapter))["IDE_ARGS"]
+    service = adapter.parents[1] / "config/samurai-codex-ide.service"
+    assert ("ExecStart=%h/.local/state/codex-ide-bridge/backend/codex " + " ".join(flags)
+            + " --listen unix://%t/%N/rpc.sock") in service.read_text()
+    prefix = ["systemctl", "--user"]
+    subprocess.run([
+        "systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit,
+        "--property=Type=exec", "--property=RuntimeDirectory=" + unit,
+        "--property=RuntimeDirectoryMode=0700", "--working-directory=" + str(root),
+        "/usr/bin/env", "-i", *[k + "=" + v for k, v in env.items()],
+        binary, *flags, "--listen", "unix://" + str(endpoint)
+    ], check=True)
+    stack.callback(subprocess.run, prefix + ["stop", unit], check=False)
+    return bridge_probe(adapter, unit=unit)
+
+
+def run(binary, systemd=False):
     with tempfile.TemporaryDirectory(prefix="codex-reconnect-") as scratch, ExitStack() as stack:
         root = Path(scratch)
-        state = root / "state"
+        state = root / ".codex"
         state.mkdir(mode=0o700)
         started, finish = Event(), Event()
         other_started, other_finish = Event(), Event()
@@ -151,22 +190,52 @@ def run(binary):
         )
         (state / "config.toml").write_text(config)
         env = {"PATH": os.defpath, "HOME": scratch, "CODEX_HOME": str(state)}
-        endpoint = root / "app.sock"
-        server = stack.enter_context(process(
-            [binary, "app-server", "--listen", f"unix://{endpoint}"], env, root,
-        ))
-        wait_for_socket(endpoint, server)
-        discovery = root / "codex-discovery"
-        report = json.dumps({"status": "running", "socketPath": str(endpoint)})
-        discovery.write_text(
-            '#!/usr/bin/python3\nimport sys\n'
-            'assert sys.argv[1:] == ["app-server", "daemon", "version"]\n'
-            f'print({report!r})\n'
-        )
-        discovery.chmod(0o700)
-        env["CODEX_IDE_BRIDGE_CODEX"] = str(discovery)
         adapter = Path(__file__).resolve().parents[1] / "bin/codex-ide-bridge"
-        proxy = [str(adapter), "app-server"]
+        if systemd:
+            proxy = disposable_unit(stack, root, binary, adapter, env)
+        else:
+            endpoint = root / "app.sock"
+            server = stack.enter_context(process(
+                [binary, "app-server", "--listen", f"unix://{endpoint}"], env, root,
+            ))
+            wait_for_socket(endpoint, server)
+            proxy = bridge_probe(adapter, endpoint=endpoint)
+
+        # The last SSH window goes away. First rejoin a running turn, then
+        # let the same turn finish with no client at all.
+        with process(proxy, env, root) as single:
+            rpc = Rpc(single)
+            solo_id = rpc.call("thread/start", {"cwd": scratch})["thread"]["id"]
+            solo_params = {"threadId": solo_id, "excludeTurns": True}
+            solo_turn = rpc.call("turn/start", {
+                "threadId": solo_id,
+                "input": [{"type": "text", "text": "offline test", "text_elements": []}],
+            })["turn"]["id"]
+            assert started.wait(timeout=20)
+            single.kill()
+            single.wait(timeout=5)
+        time.sleep(1)
+        with process(proxy, env, root) as returning:
+            rpc = Rpc(returning)
+            solo = rpc.call("thread/resume", solo_params)["thread"]
+            assert solo["id"] == solo_id and solo["status"]["type"] == "active"
+        time.sleep(1)
+        finish.set()
+        time.sleep(1)
+        with process(proxy, env, root) as later:
+            rpc = Rpc(later)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                result = rpc.call("thread/turns/list", {"threadId": solo_id})
+                if any(t["id"] == solo_turn and t["status"] == "completed" for t in result["data"]):
+                    break
+                time.sleep(0.2)
+            else:
+                raise AssertionError("no completed turn after losing the last client")
+            assert rpc.call("thread/resume", solo_params)["thread"]["id"] == solo_id
+        started.clear()
+        finish.clear()
+        print("PASS last client killed, resumed active, completed without clients, same ID and turn", flush=True)
 
         other = Rpc(stack.enter_context(process(proxy, env, root)))
         other_id = other.call("thread/start", {"cwd": scratch})["thread"]["id"]
@@ -181,9 +250,9 @@ def run(binary):
             thread = rpc.call("thread/start", {"cwd": scratch})["thread"]
             thread_id = thread["id"]
             params = {"threadId": thread_id, "excludeTurns": True}
-            rpc.call("turn/start", {
+            first_turn = rpc.call("turn/start", {
                 "threadId": thread_id, "input": [{"type": "text", "text": "test", "text_elements": []}],
-            })
+            })["turn"]["id"]
             assert started.wait(timeout=20), "the local Responses fixture did not receive the turn"
             with process([binary, "app-server"], env, root) as separate:
                 error = Rpc(separate).call("thread/resume", params, allow_error=True)
@@ -194,9 +263,15 @@ def run(binary):
             rpc = Rpc(second)
             resumed = rpc.call("thread/resume", params)["thread"]
             assert resumed["id"] == thread_id
+            with process(proxy, env, root) as third:
+                concurrent = Rpc(third).call("thread/resume", params)["thread"]
+                assert concurrent["id"] == thread_id and concurrent["status"]["type"] == "active"
+            print("PASS overlapping clients share the same active thread", flush=True)
             assert resumed["status"]["type"] == "active", resumed["status"]
             finish.set()
-            completed = rpc.receive(lambda message: message.get("method") == "turn/completed")
+            completed = rpc.receive(lambda message: message.get("method") == "turn/completed"
+                                    and message["params"]["threadId"] == thread_id
+                                    and message["params"]["turn"]["id"] == first_turn)
             assert completed["params"]["turn"]["status"] == "completed", completed
             print("PASS new client rejoined the same active thread after transport loss", flush=True)
 
@@ -227,5 +302,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("codex", type=lambda value: str(Path(value).resolve(strict=True)))
+    parser.add_argument("--systemd", action="store_true", help="use a disposable systemd user unit")
     args = parser.parse_args()
-    run(args.codex)
+    run(args.codex, args.systemd)

@@ -1,0 +1,355 @@
+#!/usr/bin/python3 -I
+"""Route the Antigravity Codex panel to the shared app-server without editing extension.js.
+
+The extension spawns ``<extension>/bin/linux-x86_64/codex`` (``chatgpt.cliExecutable``
+is application-scoped and is not read from Remote Machine settings). ``apply`` keeps
+the bundled binary as a hard link named ``codex.samurai-orig`` and atomically puts a
+small shim at the original path. The shim sends only the exact six-argument IDE
+app-server launch with the default CODEX_HOME to ``~/.local/bin/codex-ide-shared``;
+every other call executes the original binary unchanged. The shared systemd unit
+starts ``~/.local/state/codex-ide-bridge/backend/codex`` with an extra ``--listen``
+argument, so it reaches the same bundled binary through the shim (or directly after
+rollback): panel and backend keep one protocol version. Running processes are never
+signalled; a running unit on another binary is reported as NEEDS_IDLE_RESTART.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+MARKER = "samurai-codex-shared-shim-v3"
+ORIG = "codex.samurai-orig"
+UNIT = os.environ.get("CODEX_IDE_RECEIVER_UNIT", "samurai-codex-ide.service")
+IDE_ARGS = [
+    "-c", "features.code_mode_host=true",
+    "-c", "features.windows_sandbox_service=true",
+    "app-server", "--analytics-default-enabled",
+]
+# The literal launch list and the single spawn site of the qualified bundle family.
+ARGS_LITERAL = json.dumps(IDE_ARGS, separators=(",", ":")).encode()
+SPAWN_SITE = re.compile(
+    rb'let (?P<env>[\w$]+)=\{\.\.\.process\.env,[^{}]{0,200}?RUST_LOG:"warn",'
+    rb'CODEX_INTERNAL_ORIGINATOR_OVERRIDE:[\w$]+\},'
+    rb'(?P<child>[\w$]+)=\(0,[\w$]+\.spawn\)\((?P<exe>[\w$]+),[\w$]+,'
+    rb'\{stdio:\["pipe","pipe","pipe"\],env:(?P=env)\}\);'
+    rb'(?=if\((?P=child)\.pid==null\)throw new [\w$]+\(`Failed to spawn codex mcp process at \$\{(?P=exe)\}`)'
+)
+RESOLVER = re.compile(rb'let [\w$]+=[\w$]+\("cliExecutable"\);if\([\w$]+&&[\w$]+\.trim\(\)\.length>0\)return [\w$]+;'
+                      rb'let [\w$]+=[\w$]+\(\),[\w$]+=process\.platform==="win32"\?"codex\.exe":"codex";')
+
+SHIM = f"""#!/bin/sh
+# {MARKER}: managed by tmux-ide-persist bin/codex-ide-receiver; rollback restores {ORIG}.
+self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+orig="${{self%/*}}/{ORIG}"
+state="$HOME/.local/state/codex-ide-bridge"
+shared="$HOME/.local/bin/codex-ide-shared"
+if [ "$#" -eq 6 ] && [ "$1" = -c ] && [ "$2" = features.code_mode_host=true ] \\
+   && [ "$3" = -c ] && [ "$4" = features.windows_sandbox_service=true ] \\
+   && [ "$5" = app-server ] && [ "$6" = --analytics-default-enabled ] \\
+   && {{ [ -z "${{CODEX_HOME-}}" ] || [ "$CODEX_HOME" = "$HOME/.codex" ]; }} \\
+   && [ ! -e "$HOME/.config/codex-ide-bridge/disabled" ] && [ -x "$shared" ] \\
+   && [ -x "$state/backend/codex" ]; then
+  exec "$shared" "$@"
+fi
+exec "$orig" "$@"
+""".encode()
+
+
+class Hold(RuntimeError):
+    pass
+
+
+def need(condition, message):
+    if not condition:
+        raise Hold(message)
+
+
+def sha_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def head(path, size):
+    with path.open("rb") as file:
+        return file.read(size)
+
+
+def fsync_dir(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def same(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def extension(home):
+    root = home / ".antigravity-ide-server/extensions"
+    registry = json.loads((root / "extensions.json").read_text())
+    rows = [row for row in registry if row.get("identifier", {}).get("id") == "openai.chatgpt"]
+    need(len(rows) == 1, "expected exactly one registered openai.chatgpt extension")
+    folder = root / rows[0]["relativeLocation"]
+    need(folder.resolve() == folder and folder.parent == root, "extension folder is a link or outside the root")
+    manifest = json.loads((folder / "package.json").read_text())
+    need(manifest.get("publisher") == "openai" and manifest.get("name") == "chatgpt", "extension identity mismatch")
+    version = rows[0].get("version") or manifest.get("version")
+    need(manifest.get("version") == version, "registry and manifest versions differ")
+    return folder, version
+
+
+def inspect(home):
+    folder, version = extension(home)
+    bindir = folder / "bin/linux-x86_64"
+    target, orig = bindir / "codex", bindir / ORIG
+    source = (folder / "out/extension.js").read_bytes()
+    report = {
+        "extension": str(folder), "version": version, "target": str(target),
+        "spawn_sites": len(SPAWN_SITE.findall(source)),
+        "ide_args_literal": source.count(ARGS_LITERAL),
+        "resolver": len(RESOLVER.findall(source)),
+    }
+    if target.is_symlink():
+        state = "MANAGED_LINK"
+    elif not target.is_file():
+        state = "MISSING"
+    elif head(target, 4) == b"\x7fELF":
+        if not orig.exists() and not orig.is_symlink():
+            state = "BUNDLED"
+        else:
+            state = "STALE_ORIG" if same(target, orig) and not orig.is_symlink() else "FOREIGN_ORIG"
+    elif target.stat().st_size == len(SHIM) and head(target, len(SHIM)) == SHIM:
+        state = "ACTIVE" if orig.is_file() and not orig.is_symlink() else "BROKEN_SHIM"
+    else:
+        state = "FOREIGN"
+    report["state"] = state
+    backend = home / ".local/state/codex-ide-bridge/backend"
+    report["backend"] = os.readlink(backend) if backend.is_symlink() else None
+    report["backend_matches"] = report["backend"] == str(bindir)
+    report["disabled"] = (home / ".config/codex-ide-bridge/disabled").exists()
+    report["bridge"] = os.access(home / ".local/bin/codex-ide-shared", os.X_OK)
+    return report, folder, bindir, target, orig, backend
+
+
+def qualify(report):
+    need(report["spawn_sites"] == 1, "spawn site anchor not found exactly once")
+    need(report["ide_args_literal"] == 1, "IDE launch arguments changed")
+    need(report["resolver"] == 1, "executable resolver changed")
+
+
+def version_of(binary):
+    out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=20, check=True).stdout
+    need(re.fullmatch(r"codex-cli \d+\.\d+\.\d+\S*\n?", out) is not None, "unexpected codex --version output")
+    return out.strip()
+
+
+def link_backend(backend, bindir):
+    backend.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if backend.is_symlink() and os.readlink(backend) == str(bindir):
+        return False
+    need(not backend.exists() or backend.is_symlink(), "backend path is not a symlink")
+    temporary = backend.with_name(f".backend.{os.getpid()}")
+    temporary.unlink(missing_ok=True)
+    os.symlink(bindir, temporary)
+    os.replace(temporary, backend)
+    fsync_dir(backend.parent)
+    return True
+
+
+def receipt_dir(home):
+    folder = home / ".local/state/codex-ide-bridge"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+    return Path(tempfile.mkdtemp(prefix=stamp + "shim-", dir=folder))
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    with path.open("rb") as file:
+        os.fsync(file.fileno())
+
+
+def restore(target, orig, bindir):
+    """Put the preserved bundled binary back without ever dropping the last copy."""
+    if orig.is_file() and not orig.is_symlink():
+        if same(target, orig):
+            orig.unlink()
+        else:
+            os.replace(orig, target)
+        fsync_dir(bindir)
+
+
+def apply(home):
+    report, folder, bindir, target, orig, backend = inspect(home)
+    qualify(report)
+    need(report["bridge"], "install the shared bridge (install.sh --codex-ide-bridge) first")
+    if report["state"] == "ACTIVE":
+        changed = link_backend(backend, bindir)
+        print(json.dumps({"status": "ALREADY_ACTIVE", "backend_relinked": changed, "target": str(target),
+                          "unit": unit_status(home, bindir)}))
+        return
+    if report["state"] == "STALE_ORIG":
+        # An interrupted apply left a second name for the same bundled inode.
+        orig.unlink()
+        fsync_dir(bindir)
+        report["state"] = "BUNDLED"
+    need(report["state"] == "BUNDLED", "receiver state is " + report["state"] + ", expected BUNDLED")
+    before = target.stat()
+    bundled_version = version_of(target)
+    bundled_sha = sha_file(target)
+    # The backend link must exist before the shim can route anything to the unit.
+    relinked = link_backend(backend, bindir)
+    receipt = receipt_dir(home)
+    write_json(receipt / "receipt.json", {
+        "kind": MARKER, "target": str(target), "orig": str(orig), "version": report["version"],
+        "bundled_sha256": bundled_sha, "bundled_version": bundled_version, "bundled_inode": before.st_ino,
+        "shim_sha256": sha(SHIM), "backend": str(backend), "backend_before": report["backend"],
+    })
+    # Hard link first: the original path never disappears and no 300 MB copy is made.
+    os.link(target, orig)
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=bindir, prefix=".codex-shim-", delete=False) as candidate:
+            staged = Path(candidate.name)
+            candidate.write(SHIM)
+            os.fchmod(candidate.fileno(), 0o755)
+            candidate.flush()
+            os.fsync(candidate.fileno())
+        current = target.stat()
+        need((current.st_ino, current.st_size, current.st_mtime_ns)
+             == (before.st_ino, before.st_size, before.st_mtime_ns), "bundled binary changed during apply")
+        os.replace(staged, target)
+        fsync_dir(bindir)
+        need(version_of(target) == bundled_version, "shim pass-through check failed")
+    except BaseException as error:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        restore(target, orig, bindir)
+        raise Hold(f"apply reverted ({error}); receipt {receipt}") from error
+    print(json.dumps({"status": "ACTIVE", "receipt": str(receipt), "version": report["version"],
+                      "backend_relinked": relinked, "applies_to": "next Codex panel start",
+                      "unit": unit_status(home, bindir)}))
+
+
+def rollback(home, receipt):
+    record = json.loads((receipt / "receipt.json").read_text())
+    need(record.get("kind") == MARKER, "not a shim receipt")
+    report, folder, bindir, target, orig, backend = inspect(home)
+    need(str(target) == record["target"] and report["state"] == "ACTIVE", "receiver or receipt drifted")
+    need(orig.stat().st_ino == record["bundled_inode"], "preserved binary inode differs from the receipt")
+    os.replace(orig, target)
+    fsync_dir(bindir)
+    print(json.dumps({"status": "RESTORED", "target": str(target),
+                      "backend": "kept; the unit now starts the bundled binary directly"}))
+
+
+def unit_status(home, bindir):
+    info = {"name": UNIT}
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", UNIT, "-p", "LoadState", "-p", "ActiveState",
+                              "-p", "MainPID", "-p", "ExecStart"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        return {**info, "problem": "systemctl unavailable: " + str(error)}
+    data = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    info.update(load=data.get("LoadState"), active=data.get("ActiveState"))
+    match = re.search(r"path=(\S+)", data.get("ExecStart", ""))
+    info["exec"] = match[1] if match else None
+    pid = data.get("MainPID", "0")
+    info["pid"] = int(pid) if pid.isdigit() and pid != "0" else None
+    expected_exec = str(home / ".local/state/codex-ide-bridge/backend/codex")
+    if info["load"] != "loaded":
+        info["problem"] = "unit not installed"
+    elif info["exec"] != expected_exec:
+        info["problem"] = "unit is from an older release (relink with install.sh --codex-ide-bridge)"
+    elif info["active"] == "failed":
+        info["problem"] = "unit failed; inspect journalctl --user -u " + UNIT
+    elif info["pid"]:
+        try:
+            exe = os.readlink(f"/proc/{info['pid']}/exe")
+        except OSError:
+            exe = None
+        info["exe"] = exe
+        wanted = {os.path.realpath(bindir / ORIG), os.path.realpath(bindir / "codex")}
+        if not exe or exe.endswith(" (deleted)") or os.path.realpath(exe) not in wanted:
+            info["problem"] = "NEEDS_IDLE_RESTART: running on another binary"
+        info["clients"] = clients()
+    else:
+        info["note"] = "inactive; the bridge starts it on demand"
+    return info
+
+
+def clients():
+    # RuntimeDirectory=%N: the socket lives under the inspected unit's own name.
+    endpoint = Path("/run/user") / str(os.getuid()) / UNIT.removesuffix(".service") / "rpc.sock"
+    try:
+        path = os.path.realpath(endpoint, strict=True)
+        out = subprocess.run(["ss", "-xH"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sum(1 for line in out.splitlines() if path in line.split())
+
+
+def status(home):
+    report, folder, bindir, *_ = inspect(home)
+    report["unit"] = unit_status(home, bindir)
+    report["ok"] = (report["state"] == "ACTIVE" and report["backend_matches"] and report["bridge"]
+                    and not report["disabled"] and "problem" not in report["unit"]
+                    and report["spawn_sites"] == report["ide_args_literal"] == report["resolver"] == 1)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="read-only state; exit 1 unless new panels will reach a healthy shared unit")
+    sub.add_parser("apply", help="install the shim into the registered Antigravity Codex extension")
+    back = sub.add_parser("rollback", help="restore the bundled binary using an apply receipt")
+    back.add_argument("receipt", type=Path)
+    args = parser.parse_args()
+    home = Path(os.environ.get("CODEX_IDE_RECEIVER_HOME") or Path.home())
+    if args.command == "status":
+        return status(home)
+    # An external updater that replaces extension binaries can share this lock
+    # through CODEX_IDE_RECEIVER_LOCK; by default it lives in the bridge state.
+    lock = Path(os.environ.get("CODEX_IDE_RECEIVER_LOCK") or home / ".local/state/codex-ide-bridge/apply.lock")
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock.open("a") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Hold(f"another process holds {lock.name}; retry later")
+        if args.command == "apply":
+            apply(home)
+        else:
+            rollback(home, args.receipt)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Hold, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"status": "HOLD", "reason": str(error)}), file=sys.stderr)
+        sys.exit(2)

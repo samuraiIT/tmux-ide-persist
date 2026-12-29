@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 
 from wsproto import ConnectionType, WSConnection
 from wsproto.events import AcceptConnection, CloseConnection, Ping, Request, TextMessage
@@ -24,24 +25,35 @@ IDE_ARGS = [
 MAX_MESSAGE = 64 * 1024 * 1024
 
 
-def managed_socket():
-    executable = os.environ.get("CODEX_IDE_BRIDGE_CODEX") or shutil.which("codex")
-    if not executable or not Path(executable).is_absolute():
-        raise RuntimeError("install codex in PATH or set CODEX_IDE_BRIDGE_CODEX to its absolute path")
-    result = subprocess.run(
-        [executable, "app-server", "daemon", "version"],
-        check=True, capture_output=True, text=True, timeout=5,
+UNIT = "samurai-codex-ide"
+
+
+def shared_peer():
+    # Starting an already running singleton is idempotent, even across IDE
+    # windows. Never substitute a per-window server when the unit fails.
+    home = Path.home()
+    if (os.environ.get("CODEX_HOME") or str(home / ".codex")) != str(home / ".codex"):
+        raise RuntimeError("non-default CODEX_HOME must use its own CLI")
+    runtime = Path("/run/user") / str(os.getuid())
+    endpoint = runtime / UNIT / "rpc.sock"
+    # os.defpath covers /bin and /usr/bin, also on hosts without merged /usr.
+    systemctl = shutil.which("systemctl", path=os.defpath)
+    if not systemctl:
+        raise RuntimeError("systemctl not found in " + os.defpath)
+    subprocess.run(
+        [systemctl, "--user", "start", UNIT + ".service"],
+        check=True, timeout=12, stdout=subprocess.DEVNULL,
+        env={"XDG_RUNTIME_DIR": str(runtime), "PATH": os.defpath},
     )
-    daemon = json.loads(result.stdout)
-    if daemon.get("status") != "running":
-        raise RuntimeError("local Codex daemon is unavailable")
-    socket_path = daemon.get("socketPath")
-    if not isinstance(socket_path, str) or not socket_path:
-        raise RuntimeError("Codex daemon did not report a socket")
-    path = Path(socket_path)
-    if not path.is_absolute():
-        raise RuntimeError("Codex daemon returned a relative socket path")
-    return path
+    # Type=exec confirms execve, not completion of socket setup.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return connect_socket(endpoint)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("shared Codex socket did not become ready")
+            time.sleep(0.1)
 
 
 def connect_socket(path):
@@ -102,7 +114,7 @@ async def bridge(peer):
                 if isinstance(event, AcceptConnection):
                     ready.set()
                 elif isinstance(event, TextMessage):
-                    length += len(event.data)
+                    length += len(event.data.encode("utf-8"))
                     if length > MAX_MESSAGE:
                         raise RuntimeError("Codex message exceeds the bridge limit")
                     fragments.append(event.data)
@@ -143,9 +155,9 @@ async def bridge(peer):
 
 
 def main(args):
-    if args not in (["app-server"], IDE_ARGS):
+    if args != IDE_ARGS:
         raise RuntimeError("unsupported launch arguments")
-    with connect_socket(managed_socket()) as peer:
+    with shared_peer() as peer:
         asyncio.run(bridge(peer))
 
 

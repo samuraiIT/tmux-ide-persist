@@ -1,0 +1,15 @@
+[Unit]
+Description=Shared Codex app-server for Antigravity Remote SSH
+
+[Service]
+Type=exec
+RuntimeDirectory=%N
+RuntimeDirectoryMode=0700
+WorkingDirectory=%h
+Environment=CODEX_HOME=%h/.codex CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex_vscode RUST_LOG=warn
+# Fixed PATH for tools and MCP servers; commit any change here before git archive.
+# Like the extension spawn: the bundled bin directory is appended, never ahead of ~/.local/bin.
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:%h/.local/state/codex-ide-bridge/backend
+UnsetEnvironment=VSCODE_IPC_HOOK_CLI SSH_CONNECTION SSH_CLIENT SSH_TTY CODEX_THREAD_ID
+# The same bundled binary as the panel: through the shim (8 arguments with --listen pass through) or directly after rollback.
+ExecStart=%h/.local/state/codex-ide-bridge/backend/codex -c features.code_mode_host=true -c features.windows_sandbox_service=true app-server --analytics-default-enabled --listen unix://%t/%N/rpc.sock

@@ -1,5 +1,25 @@
 # Изменения
 
+## 1.2.0
+
+- Панель Codex в Antigravity подключается к общему app-server в systemd
+  user-службе `samurai-codex-ide`. Ход переживает закрытие окна и обрыв SSH.
+- Добавлен `bin/codex-ide-receiver` (`status`, `apply`, `rollback`): shim
+  во встроенном бинарнике расширения Codex 26.1218 без правки `extension.js`,
+  с проверкой места запуска, квитанцией и атомарным откатом.
+- `install.sh --codex-ide-bridge` ставит мост `codex-ide-shared` и юнит,
+  отказывается заменять чужие ссылки и drop-in, при ошибке возвращает
+  прежние ссылки.
+- Мост считает лимит сообщения в байтах UTF-8 и принимает только точный
+  запуск IDE.
+- Таблица выживания терминалов, панели Codex и Claude Code после обрыва.
+- Тесты: `codex_receiver.py`, `install_bridge.py`, `codex_bridge_guards.py`,
+  проверка `codex_reconnect.py` через одноразовый юнит (`--systemd`).
+- Несовместимо с 1.1: мост больше не ищет `codex app-server daemon`, а
+  `chatgpt.cliExecutable` не нужен. Перед обновлением checkout удалите это
+  значение и ссылку `~/.local/bin/codex-ide-bridge`; порядок описан в
+  `docs/CODEX_RECONNECT_RU.md`, раздел «Переход с 1.1».
+
 ## 1.1.0
 
 - Добавлен опциональный адаптер панели Codex к общему локальному app-server.
