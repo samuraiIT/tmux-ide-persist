@@ -6,6 +6,9 @@ Type=exec
 RuntimeDirectory=%N
 RuntimeDirectoryMode=0700
 WorkingDirectory=%h
+# One app-server keeps stdio MCP servers for every loaded chat; the default soft
+# limit of 1024 descriptors runs out (EMFILE aborts active turns).
+LimitNOFILE=65536
 Environment=CODEX_HOME=%h/.codex CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex_vscode RUST_LOG=warn
 # Fixed PATH for tools and MCP servers; commit any change here before git archive.
 # Like the extension spawn: the bundled bin directory is appended, never ahead of ~/.local/bin.
